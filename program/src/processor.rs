@@ -24,6 +24,26 @@ use crate::{
 
 pub struct Processor {}
 
+/// Unpack an SPL token account and require that it is owned by the SPL Token
+/// program and holds `expected_mint`. Without the owner-program check the
+/// unpacked fields could be forged by any program-owned account, and without
+/// the mint check the header mint is a claim the program never enforces.
+fn unpack_token_account(
+    account: &AccountInfo,
+    expected_mint: &Pubkey,
+) -> Result<Account, ProgramError> {
+    if *account.owner != spl_token::id() {
+        msg!("Token account is not owned by the SPL Token program");
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let data = Account::unpack(&account.data.borrow())?;
+    if data.mint != *expected_mint {
+        msg!("Token account mint does not match the vesting contract mint");
+        return Err(ProgramError::InvalidAccountData);
+    }
+    Ok(data)
+}
+
 impl Processor {
     pub fn process_init(
         program_id: &Pubkey,
@@ -84,10 +104,21 @@ impl Processor {
         let vesting_token_account = next_account_info(accounts_iter)?;
         let source_token_account_owner = next_account_info(accounts_iter)?;
         let source_token_account = next_account_info(accounts_iter)?;
+        // The destination account itself (not just its pubkey in the
+        // instruction data) must be passed so it can be validated below;
+        // an unvalidated destination can brick the locked funds forever.
+        let destination_token_account = next_account_info(accounts_iter)?;
 
         let vesting_account_key = Pubkey::create_program_address(&[&seeds], program_id)?;
         if vesting_account_key != *vesting_account.key {
             msg!("Provided vesting account is invalid");
+            return Err(ProgramError::InvalidArgument);
+        }
+
+        // Defense in depth: spl_token::instruction::transfer already rejects
+        // a foreign program id, but do not rely on the builder for this.
+        if spl_token_account.key != &spl_token::id() {
+            msg!("The provided spl token program account is invalid");
             return Err(ProgramError::InvalidArgument);
         }
 
@@ -110,7 +141,9 @@ impl Processor {
             return Err(ProgramError::InvalidArgument);
         }
 
-        let vesting_token_account_data = Account::unpack(&vesting_token_account.data.borrow())?;
+        // The locked asset must be the mint named in the header.
+        let vesting_token_account_data =
+            unpack_token_account(vesting_token_account, mint_address)?;
 
         if vesting_token_account_data.owner != vesting_account_key {
             msg!("The vesting token account should be owned by the vesting account.");
@@ -125,6 +158,31 @@ impl Processor {
         if vesting_token_account_data.close_authority.is_some() {
             msg!("The vesting token account should not have a close authority");
             return Err(ProgramError::InvalidAccountData);
+        }
+
+        let source_token_account_data =
+            unpack_token_account(source_token_account, mint_address)?;
+
+        if destination_token_account.key != destination_token_address {
+            msg!("Provided destination token account does not match the instruction");
+            return Err(ProgramError::InvalidArgument);
+        }
+
+        // A destination that is the vesting token account itself (or any
+        // token account owned by the vesting PDA, which can never sign a
+        // ChangeDestination) would consume schedules on Unlock while the
+        // funds stay locked with no exit. A destination that is not a real
+        // SPL token account of the contract mint can never receive an
+        // Unlock and can never be repaired by ChangeDestination either.
+        if destination_token_account.key == vesting_token_account.key {
+            msg!("The destination token account should not be the vesting token account");
+            return Err(ProgramError::InvalidArgument);
+        }
+        let destination_token_account_data =
+            unpack_token_account(destination_token_account, mint_address)?;
+        if destination_token_account_data.owner == vesting_account_key {
+            msg!("The destination token account should not be owned by the vesting account");
+            return Err(ProgramError::InvalidArgument);
         }
 
         let state_header = VestingScheduleHeader {
@@ -156,7 +214,7 @@ impl Processor {
             offset += SCHEDULE_SIZE;
         }
         
-        if Account::unpack(&source_token_account.data.borrow())?.amount < total_amount {
+        if source_token_account_data.amount < total_amount {
             msg!("The source token account has insufficient funds.");
             return Err(ProgramError::InsufficientFunds)
         };
@@ -215,10 +273,26 @@ impl Processor {
             return Err(ProgramError::InvalidArgument);
         }
 
-        let vesting_token_account_data = Account::unpack(&vesting_token_account.data.borrow())?;
+        let vesting_token_account_data =
+            unpack_token_account(vesting_token_account, &header_state.mint_address)?;
 
         if vesting_token_account_data.owner != vesting_account_key {
             msg!("The vesting token account should be owned by the vesting account.");
+            return Err(ProgramError::InvalidArgument);
+        }
+
+        // Never pay out to the vesting token account itself: a self-transfer
+        // would consume the matured schedules while the funds stay locked.
+        // Rejecting here at least preserves the schedules of contracts that
+        // were created before this validation existed.
+        if destination_token_account.key == vesting_token_account.key {
+            msg!("The destination token account should not be the vesting token account");
+            return Err(ProgramError::InvalidArgument);
+        }
+        let destination_token_account_data =
+            unpack_token_account(destination_token_account, &header_state.mint_address)?;
+        if destination_token_account_data.owner == vesting_account_key {
+            msg!("The destination token account should not be owned by the vesting account");
             return Err(ProgramError::InvalidArgument);
         }
 
@@ -306,6 +380,18 @@ impl Processor {
 
         if destination_token_account.owner != *destination_token_account_owner.key {
             msg!("The current destination token account isn't owned by the provided owner");
+            return Err(ProgramError::InvalidArgument);
+        }
+
+        // The new destination must be a real SPL token account of the
+        // contract mint, and must not be controlled by the vesting PDA
+        // (e.g. the vesting token account itself): the PDA can never sign
+        // a later ChangeDestination, so such a destination would brick
+        // the locked funds permanently.
+        let new_destination_token_account_data =
+            unpack_token_account(new_destination_token_account, &state.mint_address)?;
+        if new_destination_token_account_data.owner == vesting_account_key {
+            msg!("The new destination token account should not be owned by the vesting account");
             return Err(ProgramError::InvalidArgument);
         }
 
