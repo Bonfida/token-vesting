@@ -103,6 +103,14 @@ export function createCreateInstruction(
       isSigner: false,
       isWritable: true,
     },
+    {
+      // Passed so the program can validate that the destination is a real
+      // SPL token account of the contract mint (and not the vesting token
+      // account itself) instead of trusting the pubkey in the data.
+      pubkey: destinationTokenAccountKey,
+      isSigner: false,
+      isWritable: false,
+    },
   ];
   return new TransactionInstruction({
     keys,

@@ -286,6 +286,10 @@ pub fn create(
         AccountMeta::new(*vesting_token_account_key, false),
         AccountMeta::new_readonly(*source_token_account_owner_key, true),
         AccountMeta::new(*source_token_account_key, false),
+        // Passed so the program can validate that the destination is a real
+        // SPL token account of the contract mint (and not the vesting token
+        // account itself) instead of trusting the pubkey in the data.
+        AccountMeta::new_readonly(*destination_token_account_key, false),
     ];
     Ok(Instruction {
         program_id: *vesting_program_id,
